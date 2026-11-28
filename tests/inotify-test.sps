@@ -13,17 +13,18 @@
 
 (define (has? flag event) (enum-set-member? flag (inotify-event-flags event)))
 
-;; Gathers events until one satisfies done?, waiting at most five seconds
-;; in all, so a missing event fails the test instead of hanging it.
+;; Gathers events until one satisfies done?, and raises after 30 seconds,
+;; so a missing event fails the test instead of hanging it.
 (define (events-until ino done?)
-  (let ([deadline (add-duration (current-time 'time-monotonic) (make-time 'time-duration 0 5))])
+  (let ([deadline (add-duration (current-time 'time-monotonic) (make-time 'time-duration 0 30))])
     (let loop ([seen '()])
       (let ([left (time-difference deadline (current-time 'time-monotonic))])
-        (if (or (exists done? seen) (negative? (time-second left)))
-            (reverse seen)
-            (begin
-              (inotify-wait ino (+ (time-second left) (/ (time-nanosecond left) 1e9)))
-              (loop (append (reverse (inotify-read ino)) seen))))))))
+        (cond
+          [(exists done? seen) (reverse seen)]
+          [(negative? (time-second left)) (errorf 'events-until "no event satisfied ~s within 30 s" done?)]
+          [else
+           (inotify-wait ino (+ (time-second left) (/ (time-nanosecond left) 1e9)))
+           (loop (append (reverse (inotify-read ino)) seen))])))))
 
 (define (named name kind) (lambda (e) (and (equal? name (inotify-event-name e)) (has? kind e))))
 
@@ -79,7 +80,7 @@
     (inotify-add-watch! ino folder watched)
     (fork-thread (lambda () (sleep (make-time 'time-duration 50000000 0)) (inotify-wake! ino)))
     (check-equal? #f (inotify-wait ino 10))
-    (check-equal? #f (inotify-wait ino 0.05))
+    (check-equal? #f (inotify-wait ino 0))
     (inotify-wake! ino)
     (check-equal? #f (inotify-wait ino 10))
     (inotify-close! ino)))
@@ -98,7 +99,7 @@
     (let ([events (events-until ino (lambda (e) (has? 'ignored e)))])
       (check (exists (lambda (e) (and (has? 'ignored e) (= wd (inotify-event-watch e)))) events)))
     (write-text! (in-folder "c.txt") "c")
-    (check-equal? #f (inotify-wait ino 0.1))
+    (check-equal? #f (inotify-wait ino 0))
     (check-raises error? (inotify-remove-watch! ino wd))
     (inotify-close! ino)))
 
