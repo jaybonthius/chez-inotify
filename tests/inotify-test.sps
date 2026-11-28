@@ -26,6 +26,8 @@
            (inotify-wait ino (+ (time-second left) (/ (time-nanosecond left) 1e9)))
            (loop (append (reverse (inotify-read ino)) seen))])))))
 
+(define (wait ino seconds) (call-with-values (lambda () (inotify-wait ino seconds)) list))
+
 (define (named name kind) (lambda (e) (and (equal? name (inotify-event-name e)) (has? kind e))))
 
 (define watched (inotify-flags close-write moved-to moved-from create delete delete-self))
@@ -68,28 +70,37 @@
       (inotify-add-watch! ino (in-folder "a.txt") (enum-set-union watched (inotify-flags only-directory))))
     (inotify-close! ino)))
 
-(test "a wait with nothing to report returns #f after its time; inotify-read then finds nothing"
+(test "a wait with nothing to report returns #f and no wakes after its time; inotify-read then finds nothing"
   (let ([ino (open-inotify)])
     (inotify-add-watch! ino folder watched)
-    (check-equal? #f (inotify-wait ino 0.05))
+    (check-equal? '(#f 0) (wait ino 0.05))
     (check-equal? '() (inotify-read ino))
     (inotify-close! ino)))
 
-(test "inotify-wake! from another thread ends a wait that has no time limit, and ends only one wait"
+(test "inotify-wake! from another thread ends a wait that has no time limit, which reports the one wake it took; the next wait finds none"
   (let ([ino (open-inotify)])
     (inotify-add-watch! ino folder watched)
-    (fork-thread (lambda () (sleep (make-time 'time-duration 50000000 0)) (inotify-wake! ino)))
-    (check-equal? #f (inotify-wait ino 10))
-    (check-equal? #f (inotify-wait ino 0))
+    (fork-thread (lambda () (inotify-wake! ino)))
+    (check-equal? '(#f 1) (wait ino #f))
+    (check-equal? '(#f 0) (wait ino 0))
+    (inotify-close! ino)))
+
+(test "wakes made before a wait are all reported by it, so a thread that wakes before each message it sends lets the waiter count them"
+  (let ([ino (open-inotify)])
+    (inotify-add-watch! ino folder watched)
     (inotify-wake! ino)
-    (check-equal? #f (inotify-wait ino 10))
+    (inotify-wake! ino)
+    (check-equal? '(#f 2) (wait ino #f))
+    (inotify-wake! ino)
+    (write-text! (in-folder "w.txt") "w")
+    (check-equal? '(#t 1) (wait ino #f))
     (inotify-close! ino)))
 
 (test "a wait returns #t once an event is ready"
   (let ([ino (open-inotify)])
     (inotify-add-watch! ino folder watched)
     (write-text! (in-folder "b.txt") "b")
-    (check-equal? #t (inotify-wait ino 5))
+    (check-equal? '(#t 0) (wait ino 5))
     (check (pair? (inotify-read ino)))
     (inotify-close! ino)))
 
@@ -99,7 +110,7 @@
     (let ([events (events-until ino (lambda (e) (has? 'ignored e)))])
       (check (exists (lambda (e) (and (has? 'ignored e) (= wd (inotify-event-watch e)))) events)))
     (write-text! (in-folder "c.txt") "c")
-    (check-equal? #f (inotify-wait ino 0))
+    (check-equal? '(#f 0) (wait ino 0))
     (check-raises error? (inotify-remove-watch! ino wd))
     (inotify-close! ino)))
 

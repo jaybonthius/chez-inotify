@@ -133,13 +133,15 @@
   (define (seconds->milliseconds seconds)
     (exact (min #x7FFFFFFF (ceiling (* seconds 1000)))))
 
-  ;; The wake counter is emptied as it is seen, so one inotify-wake! ends
-  ;; one wait, and a wake made while no thread waits ends the next.
-  (define (drain-wake! ino)
+  ;; The wake counter is emptied as it is seen, so each inotify-wake! is
+  ;; counted by exactly one wait, the next to end.
+  (define (take-wakes! ino)
     (let ([counter (foreign-alloc 8)])
       (dynamic-wind
         void
-        (lambda () (c-read (inotify-wake ino) counter 8))
+        (lambda ()
+          (let-values ([(n errno) (c-read (inotify-wake ino) counter 8)])
+            (if (fx= n 8) (foreign-ref 'unsigned-64 counter 0) 0)))
         (lambda () (foreign-free counter)))))
 
   (define (inotify-wait ino seconds)
@@ -159,10 +161,9 @@
           (let-values ([(n errno) (c-poll fds 2 (if seconds (seconds->milliseconds seconds) -1))])
             (cond
               [(fx> n 0)
-               (unless (fxzero? (foreign-ref 'short fds 14))
-                 (drain-wake! ino))
-               (not (fxzero? (foreign-ref 'short fds 6)))]
-              [(or (fxzero? n) (fx= errno eintr)) #f]
+               (values (not (fxzero? (foreign-ref 'short fds 6)))
+                       (if (fxzero? (foreign-ref 'short fds 14)) 0 (take-wakes! ino)))]
+              [(or (fxzero? n) (fx= errno eintr)) (values #f 0)]
               [else (system-error 'inotify-wait errno '())])))
         (lambda () (foreign-free fds)))))
 
