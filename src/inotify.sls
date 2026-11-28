@@ -45,6 +45,7 @@
       (foreign-procedure __errno "inotify_init1" (int) int)))
   (define c-eventfd (foreign-procedure __errno "eventfd" (unsigned int) int))
   (define c-close (foreign-procedure "close" (int) int))
+  (define c-fcntl (foreign-procedure __errno (__varargs_after 2) "fcntl" (int int int) int))
   ;; A path lookup does not wait on the disk, so the path may be a Scheme
   ;; string, which a __collect_safe procedure cannot take.
   (define c-add-watch (foreign-procedure __errno "inotify_add_watch" (int utf-8 unsigned-32) int))
@@ -57,6 +58,7 @@
   (define c-strerror (foreign-procedure "strerror" (int) string))
 
   (define cloexec #o2000000)
+  (define dupfd-cloexec 1030)
   (define nonblock #o4000)
   (define pollin 1)
   (define eintr 4)
@@ -102,9 +104,19 @@
       (c-close (inotify-descriptor ino))
       (c-close (inotify-wake ino))))
 
+  (define (duplicate fd)
+    (let-values ([(copy errno) (c-fcntl fd dupfd-cloexec 0)])
+      (when (fx< copy 0) (system-error 'inotify-descriptors errno '()))
+      copy))
+
+  ;; Copies, so the thread given them closes its own numbers and never one
+  ;; another thread may still write to.
   (define (inotify-descriptors ino)
     (check-open 'inotify-descriptors ino)
-    (values (inotify-descriptor ino) (inotify-wake ino)))
+    (let ([descriptor (duplicate (inotify-descriptor ino))])
+      (values descriptor
+              (guard (c [#t (c-close descriptor) (raise c)])
+                (duplicate (inotify-wake ino))))))
 
   (define (descriptors->inotify descriptor wake)
     (unless (and (fixnum? descriptor) (fx>= descriptor 0))
@@ -133,15 +145,13 @@
   (define (seconds->milliseconds seconds)
     (exact (min #x7FFFFFFF (ceiling (* seconds 1000)))))
 
-  ;; The wake counter is emptied as it is seen, so each inotify-wake! is
-  ;; counted by exactly one wait, the next to end.
-  (define (take-wakes! ino)
+  ;; The wake counter is emptied as it is seen, so one inotify-wake! ends
+  ;; one wait, and a wake made while no thread waits ends the next.
+  (define (drain-wake! ino)
     (let ([counter (foreign-alloc 8)])
       (dynamic-wind
         void
-        (lambda ()
-          (let-values ([(n errno) (c-read (inotify-wake ino) counter 8)])
-            (if (fx= n 8) (foreign-ref 'unsigned-64 counter 0) 0)))
+        (lambda () (c-read (inotify-wake ino) counter 8))
         (lambda () (foreign-free counter)))))
 
   (define (inotify-wait ino seconds)
@@ -161,9 +171,10 @@
           (let-values ([(n errno) (c-poll fds 2 (if seconds (seconds->milliseconds seconds) -1))])
             (cond
               [(fx> n 0)
-               (values (not (fxzero? (foreign-ref 'short fds 6)))
-                       (if (fxzero? (foreign-ref 'short fds 14)) 0 (take-wakes! ino)))]
-              [(or (fxzero? n) (fx= errno eintr)) (values #f 0)]
+               (unless (fxzero? (foreign-ref 'short fds 14))
+                 (drain-wake! ino))
+               (not (fxzero? (foreign-ref 'short fds 6)))]
+              [(or (fxzero? n) (fx= errno eintr)) #f]
               [else (system-error 'inotify-wait errno '())])))
         (lambda () (foreign-free fds)))))
 
